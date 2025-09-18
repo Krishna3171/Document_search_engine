@@ -9,6 +9,8 @@ from collections import defaultdict, Counter
 from nltk.corpus import stopwords
 from nltk.stem import PorterStemmer
 from spellchecker import SpellChecker
+import tkinter as tk
+from tkinter import ttk, scrolledtext, messagebox
 
 # ----------------------------
 # Setup
@@ -163,25 +165,74 @@ def rank_documents(query_weights, dictionary, doc_lengths, top_k=10):
     return ranked[:top_k]
 
 # ----------------------------
+# GUI
+# ----------------------------
+class SearchGUI:
+    def __init__(self, master, dictionary, doc_lengths, N, filenames):
+        self.master = master
+        self.dictionary = dictionary
+        self.doc_lengths = doc_lengths
+        self.N = N
+        self.filenames = filenames
+
+        master.title("Document Search Engine")
+        master.geometry("700x500")
+
+        self.label = ttk.Label(master, text="Enter your query:")
+        self.label.pack(pady=10)
+
+        self.query_entry = ttk.Entry(master, width=80)
+        self.query_entry.pack(pady=5)
+        self.query_entry.bind('<Return>', self.search)
+
+        self.search_button = ttk.Button(master, text="Search", command=self.search)
+        self.search_button.pack(pady=5)
+
+        self.results_box = scrolledtext.ScrolledText(master, width=85, height=20, state='disabled')
+        self.results_box.pack(pady=10)
+
+    def search(self, event=None):
+        query = self.query_entry.get().strip()
+        self.results_box.config(state='normal')
+        self.results_box.delete('1.0', tk.END)
+
+        if not query:
+            self.results_box.insert(tk.END, "Please enter a query.\n")
+            self.results_box.config(state='disabled')
+            return
+
+        query_weights = process_query(query, self.dictionary, self.doc_lengths, self.N)
+        ranked_docs = rank_documents(query_weights, self.dictionary, self.doc_lengths)
+
+        if ranked_docs:
+            self.results_box.insert(tk.END, "Top results:\n\n")
+            for docID, score in ranked_docs:
+                fname = self.filenames[docID - 1]
+                self.results_box.insert(tk.END, f"Doc {docID} ({fname}), Score: {score:.4f}\n")
+        else:
+            self.results_box.insert(tk.END, "No matching documents found.\n")
+
+        self.results_box.config(state='disabled')
+
+# ----------------------------
 # Main
 # ----------------------------
-if __name__ == "__main__":
+def main():
     index_file = "index.pkl"
     corpus_dir = "Corpus"  # set your directory here
 
     if os.path.exists(index_file):
-        print("Loading index from cache...")
         with open(index_file, "rb") as f:
             dictionary, doc_lengths, N, filenames = pickle.load(f)
     else:
         if not os.path.isdir(corpus_dir):
-            print("Corpus directory not found!")
-            exit(1)
+            messagebox.showerror("Error", "Corpus directory not found!")
+            return
 
         files = [f for f in os.listdir(corpus_dir) if os.path.isfile(os.path.join(corpus_dir, f))]
         if not files:
-            print("No files in corpus directory!")
-            exit(1)
+            messagebox.showerror("Error", "No files in corpus directory!")
+            return
 
         results = {}
         for filename in files:
@@ -200,23 +251,9 @@ if __name__ == "__main__":
         with open(index_file, "wb") as f:
             pickle.dump((dictionary, doc_lengths, N, filenames), f)
 
-        print(f"Indexed {N} documents, {len(dictionary)} unique terms. Index saved to {index_file}")
+    root = tk.Tk()
+    app = SearchGUI(root, dictionary, doc_lengths, N, filenames)
+    root.mainloop()
 
-    # Example interactive search
-    while True:
-        query = input("\nEnter query (or 'exit'): ")
-        if query.lower() == "exit":
-            break
-
-        query_weights = process_query(query, dictionary, doc_lengths, N)
-        ranked_docs = rank_documents(query_weights, dictionary, doc_lengths)
-
-        if ranked_docs:
-            print("\nTop results:")
-            for docID, score in ranked_docs:
-                fname = filenames[docID - 1]
-                print(f"Doc {docID} ({fname}), Score {score}")
-        else:
-            print("No matching documents found.")
-
-
+if __name__ == "__main__":
+    main()
