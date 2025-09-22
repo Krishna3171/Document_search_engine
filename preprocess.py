@@ -120,11 +120,16 @@ def build_index(results):
 # Query Processing
 # ----------------------------
 def process_query(query, dictionary, doc_lengths, N):
-    """Process query with ltc scheme and Soundex expansion (no query normalization for ltc)."""
-    tokens, _ = preprocess_text(query)
+    """Process query with ltc scheme and Soundex expansion, including normalization."""
+    stems, _ = preprocess_text(query)
+    # Also get original query words for highlighting
+    original_tokens = [
+        t for t in nltk.word_tokenize(query.lower())
+        if alpha_pattern.match(t) and len(t) > 1 and t not in stop_words
+    ]
 
     expanded_tokens = []
-    for t in tokens:
+    for t in stems:
         if t not in dictionary:
             code = soundex(normalize_ascii(t))
             soundex_matches = [
@@ -137,14 +142,20 @@ def process_query(query, dictionary, doc_lengths, N):
     tf_counts = Counter(expanded_tokens)
     query_weights = {}
 
+    # Compute raw weights
     for term, tf in tf_counts.items():
         if term in dictionary:
             idf = math.log10(N / dictionary[term]["df"])
             w = (1 + math.log10(tf)) * idf
             query_weights[term] = w
 
-    # No normalization for ltc (ltn) query weighting
-    return query_weights
+    # Normalize query weights (ltc: cosine normalization)
+    norm = math.sqrt(sum(w**2 for w in query_weights.values()))
+    if norm > 0:
+        for term in query_weights:
+            query_weights[term] /= norm
+
+    return query_weights, original_tokens, stems  # Return both for highlighting
 
 # ----------------------------
 # Ranking
@@ -168,12 +179,13 @@ def rank_documents(query_weights, dictionary, doc_lengths, top_k=10):
 # GUI
 # ----------------------------
 class SearchGUI:
-    def __init__(self, master, dictionary, doc_lengths, N, filenames):
+    def __init__(self, master, dictionary, doc_lengths, N, filenames, corpus_dir):
         self.master = master
         self.dictionary = dictionary
         self.doc_lengths = doc_lengths
         self.N = N
         self.filenames = filenames
+        self.corpus_dir = corpus_dir
 
         master.title("Document Search Engine")
         master.geometry("700x500")
@@ -183,36 +195,95 @@ class SearchGUI:
 
         self.query_entry = ttk.Entry(master, width=80)
         self.query_entry.pack(pady=5)
-        self.query_entry.bind('<Return>', self.search)
+        self.query_entry.bind('<Return>', lambda event: self.search())
 
         self.search_button = ttk.Button(master, text="Search", command=self.search)
         self.search_button.pack(pady=5)
 
-        self.results_box = scrolledtext.ScrolledText(master, width=85, height=20, state='disabled')
+        self.results_box = tk.Listbox(master, width=85, height=20)
         self.results_box.pack(pady=10)
+        self.results_box.bind('<<ListboxSelect>>', self.open_document)
 
-    def search(self, event=None):
+        self.ranked_docs = []
+        self.query_terms = []
+        self.query_stems = []
+        self.original_query = ""
+
+    def search(self):
         query = self.query_entry.get().strip()
-        self.results_box.config(state='normal')
-        self.results_box.delete('1.0', tk.END)
+        self.results_box.delete(0, tk.END)
+        self.ranked_docs = []
+        self.query_terms = []
+        self.query_stems = []
+        self.original_query = query
 
         if not query:
-            self.results_box.insert(tk.END, "Please enter a query.\n")
-            self.results_box.config(state='disabled')
+            self.results_box.insert(tk.END, "Please enter a query.")
             return
 
-        query_weights = process_query(query, self.dictionary, self.doc_lengths, self.N)
+        query_weights, query_terms, query_stems = process_query(query, self.dictionary, self.doc_lengths, self.N)
         ranked_docs = rank_documents(query_weights, self.dictionary, self.doc_lengths)
+        self.ranked_docs = ranked_docs
+        self.query_terms = query_terms
+        self.query_stems = query_stems
 
         if ranked_docs:
-            self.results_box.insert(tk.END, "Top results:\n\n")
+            self.results_box.insert(tk.END, "Top results:")
             for docID, score in ranked_docs:
                 fname = self.filenames[docID - 1]
-                self.results_box.insert(tk.END, f"Doc {docID} ({fname}), Score: {score:.4f}\n")
+                self.results_box.insert(tk.END, f"Doc {docID} ({fname}), Score: {score:.4f}")
         else:
-            self.results_box.insert(tk.END, "No matching documents found.\n")
+            self.results_box.insert(tk.END, "No matching documents found.")
 
-        self.results_box.config(state='disabled')
+    def open_document(self, event=None):
+        selection = self.results_box.curselection()
+        if not selection or self.ranked_docs == []:
+            return
+        index = selection[0]
+        # Skip header line
+        if index == 0:
+            return
+        docID, score = self.ranked_docs[index - 1]
+        fname = self.filenames[docID - 1]
+        filepath = os.path.join(self.corpus_dir, fname)
+        try:
+            with open(filepath, "r", encoding="utf-8") as f:
+                text = f.read()
+        except Exception:
+            messagebox.showerror("Error", f"Could not open {fname}")
+            return
+
+        # Show document in new window with highlights
+        doc_window = tk.Toplevel(self.master)
+        doc_window.title(f"{fname} (Score: {score:.4f})")
+        doc_window.geometry("800x600")
+
+        text_box = scrolledtext.ScrolledText(doc_window, width=100, height=35)
+        text_box.pack(padx=10, pady=10, fill=tk.BOTH, expand=True)
+        text_box.insert(tk.END, text)
+        text_box.config(state='normal')
+
+        # Highlight original query terms (case-insensitive, word boundaries)
+        # Use the original query entered by the user
+        original_query_tokens = [
+            t for t in nltk.word_tokenize(self.original_query)
+            if alpha_pattern.match(t) and len(t) > 1
+        ]
+        highlight_terms = set(original_query_tokens)
+        for term in highlight_terms:
+            if not term:
+                continue
+            start = "1.0"
+            pattern = r'\y' + re.escape(term) + r'\y'
+            while True:
+                idx_start = text_box.search(pattern, start, tk.END, nocase=1, regexp=True)
+                if not idx_start:
+                    break
+                idx_end = f"{idx_start}+{len(term)}c"
+                text_box.tag_add("highlight", idx_start, idx_end)
+                start = idx_end
+        text_box.tag_config("highlight", background="yellow", foreground="black")
+        text_box.config(state='disabled')
 
 # ----------------------------
 # Main
@@ -252,7 +323,7 @@ def main():
             pickle.dump((dictionary, doc_lengths, N, filenames), f)
 
     root = tk.Tk()
-    app = SearchGUI(root, dictionary, doc_lengths, N, filenames)
+    app = SearchGUI(root, dictionary, doc_lengths, N, filenames, corpus_dir)
     root.mainloop()
 
 if __name__ == "__main__":
